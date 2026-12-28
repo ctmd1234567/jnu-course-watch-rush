@@ -23,6 +23,10 @@ const DEFAULT_TIMEOUT = 15_000;
 const RUSH_READINESS_REFRESH_MS = 20_000;
 const RUSH_WARMUP_LEAD_MS = 30_000;
 const LOGIN_ENTRY_NAME = /^(?:登\s*录|统一认证|统一认证登录|登录选课系统|进入系统|进入选课系统)$/;
+const ROUND_NAME_PATTERNS = Object.freeze({
+  major: /专业课选课轮次|专业课/,
+  general: /通选课预选课轮次|通选课|校公选课|公共选修|公选课预选/,
+});
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const safeUrl = value => {
@@ -135,7 +139,14 @@ function assessCourseResult(result) {
     hasRatio || /可选|不可选|已满/.test(result.capacityText || '');
   const consistent = !(capacity.remaining === 0 && result.fullFlag === '0') &&
     !(capacity.remaining > 0 && result.isFull);
-  const reliable = Boolean(result.alreadySelected || (result.courseName && hasAvailabilitySignal && consistent));
+  // 通识选修课的页面只展示“课容量”数字，不展示已选/总容量比值；
+  // 此时可点击且未禁用的“选择”链接本身就是页面的可选信号。
+  const publicChoiceSignal = result.surface === 'public' &&
+    result.choiceVisible && !result.disabled && !result.isFull && !result.isConflict &&
+    (result.capacity != null || Boolean(result.capacityText));
+  const reliable = Boolean(result.alreadySelected || (
+    result.courseName && (hasAvailabilitySignal || publicChoiceSignal) && consistent
+  ));
   return {
     ...result,
     ...capacity,
@@ -216,7 +227,7 @@ function isCourseSearchResponse(response, expectedHostname = PORTALS.standard.ho
     return ['xhr', 'fetch'].includes(request.resourceType()) &&
       request.method() === 'POST' &&
       url.hostname === expectedHostname &&
-      /\/sys\/xsxkapp\/elective\/queryCourse\.do$/i.test(url.pathname);
+      /\/sys\/xsxkapp\/elective\/(?:queryCourse|publicCourse|programCourse)\.do$/i.test(url.pathname);
   } catch (_) {
     return false;
   }
@@ -306,6 +317,7 @@ class CourseAgent {
     this.selectionGeneration = 0;
     this.selectionReady = false;
     this.graduateNetwork = [];
+    this.manualRoundNotified = false;
     this.runtime = {
       running: false,
       browser: 'closed',
@@ -328,6 +340,11 @@ class CourseAgent {
   portalConfig() {
     const portalId = this.store.state.settings.portal === 'freshman' ? 'graduate' : this.store.state.settings.portal;
     return PORTALS[portalId] || PORTALS.standard;
+  }
+
+  roundSetting() {
+    const round = this.store.state.settings?.round;
+    return ['major', 'general', 'manual'].includes(round) ? round : 'major';
   }
 
   portalAdapter() {
@@ -619,7 +636,10 @@ class CourseAgent {
     this.context = await chromium.launchPersistentContext(activeProfileDir, {
       executablePath,
       headless: false,
-      chromiumSandbox: true,
+      // Windows 上部分受限桌面/安全软件会话会拒绝 Chromium 沙箱所需的
+      // 命名管道权限，表现为 Edge 进程已启动但 Playwright 180 秒连不上。
+      // 浏览器只访问学校选课系统与本地界面；这里关闭 Chromium 沙箱以保证可用。
+      chromiumSandbox: false,
       viewport: null,
       args: [
         '--start-maximized',
@@ -698,7 +718,7 @@ class CourseAgent {
       let hasApp = false;
       for (const frame of candidate.frames()) {
         hasApp = (await frame.locator(
-          '#cvSplitSchoolCourse, #cvSchoolCourse, #cvRecommendCourse, #aSplitSchoolCourse',
+          '#cvSplitSchoolCourse, #cvSchoolCourse, #cvRecommendCourse, #aSplitSchoolCourse, #cvPublicCourse, #aPublicCourse',
         ).count().catch(() => 0)) > 0;
         if (hasApp) break;
       }
@@ -753,6 +773,7 @@ class CourseAgent {
       return false;
     }
     if (await this.isSelectionApp()) {
+      await this.ensureConfiguredRound().catch(() => false);
       this.markSelectionReady('检测到有效选课页面');
       this.updateRuntime({ login: 'ok', diagnostic: makeDiagnostic('ready') });
       return true;
@@ -782,6 +803,7 @@ class CourseAgent {
         return false;
       }
       if (await this.enterSelectionIfNeeded()) {
+        await this.ensureConfiguredRound().catch(() => false);
         this.markSelectionReady('登录或开始选课后进入');
         this.updateRuntime({ login: 'ok', message: '登录已恢复', diagnostic: makeDiagnostic('ready', '已自动重新进入选课系统。') });
         this.log('success', '登录状态已恢复');
@@ -800,6 +822,28 @@ class CourseAgent {
       await sleep(2_000);
     }
     return false;
+  }
+
+  async ensureConfiguredRound() {
+    if (!await this.isSelectionApp()) return false;
+    if (this.roundSetting() === 'manual') return false;
+    const target = this.roundSetting();
+    const pattern = ROUND_NAME_PATTERNS[target];
+    const currentName = (await this.page.locator('#cvStageName').first().innerText({ timeout: 800 }).catch(() => ''))
+      .replace(/\s+/g, ' ').trim();
+    // 选课页不一定暴露轮次名；未知时不要反复尝试切换，避免刷日志。
+    if (!currentName) return false;
+    if (pattern.test(currentName)) return true;
+    this.log('info', `当前轮次为“${currentName}”，准备切换到${target === 'general' ? '通选课预选课轮次' : '专业课选课轮次'}`);
+    const switchedDialog = await this.clickFirstVisible([
+      frame => frame.locator('.qhlc-btn:visible'),
+      frame => frame.getByRole('button', { name: /切换轮次/ }),
+    ], 1_000).catch(() => false);
+    if (!switchedDialog) return false;
+    await sleep(500);
+    const selected = await this.selectStandardRoundIfVisible().catch(() => false);
+    if (selected) await sleep(800);
+    return selected;
   }
 
   async maintainRushReadiness(courses) {
@@ -848,18 +892,100 @@ class CourseAgent {
 
   async enterStandardSelectionIfNeeded() {
     if (await this.adoptStandardSelectionPage()) return true;
-    const clicked = await this.clickFirstVisible([
+    if (this.roundSetting() === 'manual') {
+      if (!this.manualRoundNotified) {
+        this.manualRoundNotified = true;
+        this.log('info', '轮次设为手动：请在浏览器里选择轮次并点“开始选课”；程序不会自动点');
+        this.updateRuntime({
+          message: '轮次手动选择：请在浏览器里选择轮次并点“开始选课”',
+          diagnostic: makeDiagnostic('ready', '程序已停在选课页入口，等待你手动选择轮次。'),
+        });
+      }
+      return false;
+    }
+    const startButtonSelectors = [
       frame => frame.locator('#changeCampus'),
       frame => frame.getByRole('button', { name: /^(开始选课|进入选课|进入选课系统|开始选择)$/ }),
       frame => frame.getByRole('link', { name: /^(开始选课|进入选课|进入选课系统|开始选择)$/ }),
       frame => frame.getByText(/^(开始选课|进入选课|进入选课系统|开始选择)$/),
-    ]).catch(() => false);
+    ];
+    await this.selectStandardRoundIfVisible().catch(() => false);
+    let clicked = await this.clickFirstVisible(startButtonSelectors, 1_000).catch(() => false);
+    if (!clicked) {
+      // 轮次弹窗可能遮住“开始选课”按钮；先选轮次，再重新点开始。
+      if (await this.selectStandardRoundIfVisible().catch(() => false)) {
+        clicked = await this.clickFirstVisible(startButtonSelectors, 1_500).catch(() => false);
+      }
+    }
     if (!clicked) return false;
     this.log('info', '已点击开始选课，等待选课页面');
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
       if (await this.adoptStandardSelectionPage()) return true;
+      if (await this.selectStandardRoundIfVisible().catch(() => false)) {
+        this.log('info', '选课轮次已确认，重新点击开始选课');
+        await this.clickFirstVisible(startButtonSelectors, 1_500).catch(() => false);
+      }
       await sleep(500);
+    }
+    return false;
+  }
+
+  async selectStandardRoundIfVisible() {
+    if (!this.page) return false;
+    if (this.roundSetting() === 'manual') return false;
+    for (const frame of this.page.frames()) {
+      const rows = frame.locator('.electiveBatch-row');
+      const count = await rows.count().catch(() => 0);
+      if (!count) continue;
+      const visible = await rows.first().isVisible().catch(() => false);
+      if (!visible) continue;
+      const round = this.roundSetting();
+      const pattern = ROUND_NAME_PATTERNS[round];
+      const choices = await rows.evaluateAll(items => items.map((item, index) => {
+        const radio = item.querySelector('input.cv-electiveBatch-select');
+        let value = null;
+        try { value = JSON.parse(radio?.getAttribute('data-value') || 'null'); } catch (_) {}
+        const nameNode = item.querySelector('.cv-electiveBatch-name');
+        const name = (nameNode?.innerText || value?.name || item.innerText || '').replace(/\s+/g, ' ').trim();
+        return {
+          index,
+          name,
+          hasRadio: Boolean(radio),
+          canSelect: value?.canSelect ?? null,
+        };
+      }));
+      const target = choices.find(choice => choice.hasRadio &&
+        (choice.canSelect === null || choice.canSelect === '1') &&
+        pattern.test(choice.name));
+      if (!target) {
+        this.log('warn', `轮次弹窗中没有当前设置可选中的轮次：${round === 'general' ? '通选课预选课轮次' : '专业课选课轮次'}`);
+        return false;
+      }
+      const row = rows.nth(target.index);
+      const radio = row.locator('input.cv-electiveBatch-select').first();
+      if (!await radio.isChecked().catch(() => false)) await radio.check();
+      // 部分轮次会弹出选课须知，需先勾选同意，否则“确定”不会关闭弹窗。
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const notice = frame.locator('.electiveBatchXznr #tyxz-input:visible');
+        if (await notice.count().catch(() => 0)) {
+          if (!await notice.isChecked().catch(() => false)) await notice.check().catch(() => {});
+        }
+        const confirm = frame.locator('button:visible, a:visible, .bh-btn:visible')
+          .filter({ hasText: /^(确定|确认)$/ })
+          .last();
+        if (await confirm.count().catch(() => 0)) {
+          await confirm.click().catch(() => {});
+          await sleep(500);
+          if (!await rows.first().isVisible().catch(() => false)) {
+            this.log('success', `已选择选课轮次：${target.name}`);
+            return true;
+          }
+        } else {
+          await sleep(500);
+        }
+      }
+      return false;
     }
     return false;
   }
@@ -896,6 +1022,24 @@ class CourseAgent {
     throw new Error('无法进入全校课程页面');
   }
 
+  async gotoPublicCourses() {
+    if (await this.page.locator('#cvPublicCourse:visible').count().catch(() => 0)) {
+      this.updateRuntime({ page: 'public' });
+      return 'public';
+    }
+    await this.clickFirstVisible([
+      frame => frame.locator('#aPublicCourse'),
+      frame => frame.getByRole('link', { name: /^通识教育选修课$/ }),
+      frame => frame.getByText(/^通识教育选修课$/),
+    ], 1_000);
+    await sleep(1_200);
+    if (await this.page.locator('#cvPublicCourse:visible').count().catch(() => 0)) {
+      this.updateRuntime({ page: 'public' });
+      return 'public';
+    }
+    throw new Error('无法进入通识教育选修课页面');
+  }
+
   async throttle(mode) {
     const configuredGap = mode === 'rush'
       ? Math.max(0, Number(this.store.state.settings.rushActionGapMs) || 0)
@@ -909,11 +1053,33 @@ class CourseAgent {
     return this.portalAdapter().searchCourse(course);
   }
 
+  async manualSelectedRoundKind() {
+    const stageName = (await this.page.locator('#cvStageName').first()
+      .innerText({ timeout: 800 }).catch(() => ''))
+      .replace(/\s+/g, ' ').trim();
+    if (ROUND_NAME_PATTERNS.general.test(stageName)) return 'general';
+    if (ROUND_NAME_PATTERNS.major.test(stageName)) return 'major';
+    if (await this.page.locator('#cvPublicCourse:visible').count().catch(() => 0)) return 'general';
+    if (await this.page.locator('#cvSplitSchoolCourse:visible, #cvSchoolCourse:visible').count().catch(() => 0)) return 'major';
+    return null;
+  }
+
   async searchStandardCourse(course) {
     const searchStartedAt = Date.now();
-    const pageKind = await this.gotoAllCourses();
+    let pageKind;
+    if (this.roundSetting() === 'manual') {
+      const selectedRound = await this.manualSelectedRoundKind();
+      if (selectedRound === 'general') pageKind = await this.gotoPublicCourses();
+      else if (selectedRound === 'major') pageKind = await this.gotoAllCourses();
+      else throw new Error('轮次设为手动，但尚未在浏览器里选择轮次并开始选课');
+    } else {
+      pageKind = this.roundSetting() === 'general'
+        ? await this.gotoPublicCourses()
+        : await this.gotoAllCourses();
+    }
+    const publicMode = pageKind === 'public';
     const split = pageKind === 'split';
-    const input = this.page.locator(split ? '#splitSchoolSearch' : '#schoolSearch').first();
+    const input = this.page.locator(publicMode ? '#publicSearch' : split ? '#splitSchoolSearch' : '#schoolSearch').first();
     const button = this.page.locator('#splitSearchBtn').first();
     await this.throttle(course.mode);
     await input.click();
@@ -926,7 +1092,7 @@ class CourseAgent {
     if (enteredCourseNumber !== course.courseNumber) {
       throw new Error(`课程搜索框内容异常：期望 ${course.courseNumber}，实际 ${enteredCourseNumber || '空'}`);
     }
-    const bodySelector = split ? '#splitSchoolBody' : '#schoolBody';
+    const bodySelector = publicMode ? '#publicBody' : split ? '#splitSchoolBody' : '#schoolBody';
     const body = this.page.locator(bodySelector);
     const before = await body.innerHTML().catch(() => '');
     const queryResponse = this.page.waitForResponse(
@@ -938,7 +1104,7 @@ class CourseAgent {
         return { type: 'response', ok: response.ok(), status: response.status(), signals: responseSignals(payload) };
       })
       .catch(() => null);
-    if (split && await button.isVisible().catch(() => false)) await button.click();
+    if (!publicMode && split && await button.isVisible().catch(() => false)) await button.click();
     else await input.press('Enter');
 
     const domChanged = this.page.waitForFunction(
@@ -976,11 +1142,12 @@ class CourseAgent {
         { timeout: 4_000 },
       ).catch(() => null);
     }
-    const paged = await this.collectStandardCoursePages(course, bodySelector);
+    const paged = await this.collectStandardCoursePages(course, bodySelector, publicMode ? '#publicDown' : '');
     return { ...paged, durationMs: Date.now() - searchStartedAt };
   }
 
   async readStandardCoursePage(course, bodySelector) {
+    const publicMode = bodySelector === '#publicBody';
     await this.page.locator(`${bodySelector} .cv-row`).first().waitFor({ state: 'attached', timeout: 4_000 }).catch(() => {});
     await sleep(120);
     const rows = this.page.locator(`${bodySelector} .cv-row`);
@@ -988,37 +1155,73 @@ class CourseAgent {
     const count = Math.min(await rows.count().catch(() => 0), 100);
     for (let i = 0; i < count; i++) {
       const row = rows.nth(i);
-      const result = await row.evaluate(el => {
+      const result = await row.evaluate((el, { expectedCourseNumber, publicMode }) => {
         const text = selector => (el.querySelector(selector)?.innerText || '').replace(/\s+/g, ' ').trim();
+        const firstText = selectors => {
+          for (const selector of selectors) {
+            const value = text(selector);
+            if (value) return value;
+          }
+          return '';
+        };
+        const rowText = (el.innerText || '').replace(/\s+/g, ' ').trim();
         const setting = el.querySelector('.cv-setting-col');
         const choice = el.querySelector('.cv-choice');
-        const fullFlag = choice?.getAttribute('isFull') ?? null;
+        const fullFlag = choice?.getAttribute('isFull') ??
+          el.getAttribute('isFull') ??
+          el.querySelector('[isFull]')?.getAttribute('isFull') ??
+          null;
         const settingText = (setting?.innerText || '').replace(/\s+/g, ' ').trim();
+        const publicNumberFallback = rowText.includes(expectedCourseNumber) ? expectedCourseNumber : '';
+        const classIdFallback = (rowText.match(/\b\d{10}\b/) || [''])[0];
+        const capacityFallback = (rowText.match(/\b\d{1,4}\s*[/／]\s*\d{1,4}\b/) || [''])[0];
+        const capacityText = firstText([
+          '.cv-school-capcity-col',
+          '[class*="capcity"]',
+          '[class*="capacity"]',
+        ]) || capacityFallback;
+        const courseNumberText = firstText(['.cv-school-number-col', '[class*="number"]']);
+        const courseNameText = firstText(['.cv-school-title-col', '[class*="title"]']);
+        const teachingClassText = firstText([
+          '.cv-school-jxbid-col',
+          '.cv-school-index-col',
+          '[class*="jxbid"]',
+        ]);
+        let courseNameFallback = '';
+        const numberIndex = rowText.indexOf(expectedCourseNumber);
+        if (numberIndex >= 0) {
+          const afterNumber = rowText.slice(numberIndex + expectedCourseNumber.length).trim();
+          const classIdIndex = classIdFallback ? afterNumber.indexOf(classIdFallback) : -1;
+          courseNameFallback = (classIdIndex > 0 ? afterNumber.slice(0, classIdIndex) : afterNumber)
+            .replace(/\s+/g, ' ').trim().slice(0, 120);
+        }
         const choiceVisible = Boolean(choice && getComputedStyle(choice).display !== 'none' &&
           getComputedStyle(choice).visibility !== 'hidden' && choice.getClientRects().length);
         const alreadySelected = Boolean(
           setting?.classList.contains('cv-selected') ||
-          /已选|已获得|已中选|选课成功/.test(settingText),
+          el.querySelector('.cv-selected') ||
+          /已选|已获得|已中选|选课成功/.test(settingText || rowText),
         );
         return {
-          courseNumber: text('.cv-school-number-col'),
-          courseName: text('.cv-school-title-col'),
-          teachingClassId: text('.cv-school-jxbid-col, .cv-school-index-col'),
-          teacher: text('.cv-school-teacher-col'),
-          capacityText: text('.cv-school-capcity-col'),
+          courseNumber: courseNumberText || publicNumberFallback,
+          courseName: courseNameText || courseNameFallback,
+          teachingClassId: teachingClassText || classIdFallback,
+          teacher: firstText(['.cv-school-teacher-col', '[class*="teacher"]']),
+          capacityText,
           settingText,
           settingClass: setting?.className || '',
           choiceExists: Boolean(choice),
           choiceVisible,
           choiceText: (choice?.innerText || '').trim(),
           fullFlag,
-          isFull: fullFlag === '1' || /已满|人数已满|不可选/.test(text('.cv-school-capcity-col')),
+          isFull: fullFlag === '1' || /已满|人数已满|不可选/.test(capacityText) || /人数已满/.test(rowText),
           alreadySelected,
           disabled: !choice || !choiceVisible || choice.classList.contains('cv-disabled') || choice.hasAttribute('disabled') || choice.getAttribute('aria-disabled') === 'true',
           hasTest: choice?.getAttribute('hasTest') === '1',
           isConflict: choice?.getAttribute('isConflict') === '1',
+          surface: publicMode ? 'public' : 'school',
         };
-      });
+      }, { expectedCourseNumber: course.courseNumber, publicMode });
       if (result.courseNumber === course.courseNumber || result.courseNumber.startsWith(`${course.courseNumber}[`)) {
         if (!course.teachingClassId || result.teachingClassId === course.teachingClassId) {
           results.push({ row, choice: row.locator('.cv-choice').first(), ...result });
@@ -1029,7 +1232,22 @@ class CourseAgent {
     return { matches: results, totalRows: count, signature: signature.slice(0, 50_000) };
   }
 
-  async advanceStandardCoursePage(bodySelector, previousSignature) {
+  async advanceStandardCoursePage(bodySelector, previousSignature, explicitSelector = '') {
+    if (explicitSelector) {
+      const explicit = this.page.locator(explicitSelector).first();
+      if (!await explicit.isVisible({ timeout: 200 }).catch(() => false)) return false;
+      const disabled = await explicit.evaluate(element =>
+        element.matches(':disabled, [disabled], [aria-disabled="true"], .disabled, .is-disabled') ||
+        Boolean(element.closest('.disabled, .is-disabled, [aria-disabled="true"]')),
+      ).catch(() => true);
+      if (disabled) return false;
+      await explicit.click({ timeout: DEFAULT_TIMEOUT });
+      return await this.page.waitForFunction(
+        ({ selector, previous }) => (document.querySelector(selector)?.innerHTML || '').slice(0, 50_000) !== previous,
+        { selector: bodySelector, previous: previousSignature },
+        { timeout: 5_000 },
+      ).then(() => true).catch(() => false);
+    }
     const candidates = this.page.locator([
       '[aria-label="下一页"]',
       '[title="下一页"]',
@@ -1065,7 +1283,7 @@ class CourseAgent {
     return false;
   }
 
-  async collectStandardCoursePages(course, bodySelector) {
+  async collectStandardCoursePages(course, bodySelector, nextSelector = '') {
     const matches = [];
     const signatures = new Set();
     let totalRows = 0;
@@ -1091,14 +1309,17 @@ class CourseAgent {
           result.choice = null;
         }
       }
-      if (!await this.advanceStandardCoursePage(bodySelector, pageResult.signature)) break;
+      if (!await this.advanceStandardCoursePage(bodySelector, pageResult.signature, nextSelector)) break;
     }
     return { matches, totalRows, pagesScanned };
   }
 
   async confirmDialogs(course, result) {
     const dialog = this.page.locator('#cvDialog:visible').last();
-    if (!await dialog.isVisible({ timeout: 2_000 }).catch(() => false)) return;
+    // 公选课点击“选择”后可能先异步查询志愿等级再弹确认框；
+    // locator.isVisible 不等待，必须显式 waitFor，否则会错过弹窗。
+    await dialog.waitFor({ state: 'visible', timeout: 4_000 }).catch(() => {});
+    if (!await dialog.isVisible().catch(() => false)) return;
     const dialogText = (await dialog.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
     if (/失败|不可选|冲突|已满|超过|上限|学分|重复|限制|不能|不符合|禁止/.test(dialogText) && !/确认选择/.test(dialogText)) {
       await dialog.locator('.cv-sure, [type="sure"]').first().click().catch(() => {});
@@ -1114,7 +1335,8 @@ class CourseAgent {
 
   async handleExperimentDialog(course) {
     const table = this.page.locator('.syk-table:visible, #testCourse_choice_btn:visible').first();
-    if (!await table.isVisible({ timeout: 2_000 }).catch(() => false)) return;
+    await table.waitFor({ state: 'visible', timeout: 4_000 }).catch(() => {});
+    if (!await table.isVisible().catch(() => false)) return;
     if (!this.store.state.settings.autoPickExperiment) {
       this.log('warn', `${course.courseNumber} 需要选择实验教学班，已暂停该课程`);
       throw new Error('需要人工选择实验教学班');
@@ -1448,6 +1670,8 @@ class CourseAgent {
       return;
     }
     const full = /已满|人数已满|容量已满|没有余量|无余量/.test(attempt.message);
+    const notOpen = /当前时间不在选课开放时间范围|未到选课时间|尚未开放|未开放/i.test(attempt.message);
+    const rateLimited = /429|403|too many requests|请求过于频繁|操作过于频繁|访问过于频繁|稍后再试|请稍后再试|限流|风控/i.test(attempt.message);
     const classified = classifyError(new Error(attempt.message));
     course.status = full ? 'full' : attempt.manual ? 'manual' : 'error';
     course.lastError = attempt.message;
@@ -1462,6 +1686,13 @@ class CourseAgent {
       this.markSelectionUnavailable('学校返回 Session 失效代码 302');
       this.updateRuntime({ login: 'unknown' });
       course.nextCheckAt = 0;
+    } else if (notOpen) {
+      // 抢课定时如果早于开放时间或学校临时关闭，别以 0ms 间隔连续重试。
+      course.nextCheckAt = Date.now() + 30_000;
+      this.log('warn', `${course.courseNumber} 当前不在选课开放时间，30 秒后重试`);
+    } else if (rateLimited) {
+      course.nextCheckAt = Date.now() + 15_000;
+      this.log('warn', `${course.courseNumber} 疑似被限流/拒绝，15 秒后重试`);
     } else {
       this.scheduleNext(course, true);
     }
@@ -1740,6 +1971,7 @@ module.exports = {
   executableFromOpenCommand,
   isChromiumExecutable,
   PORTALS,
+  ROUND_NAME_PATTERNS,
   safeUrl,
   sanitizeGraduatePageDiagnostic,
   graduateUnsupportedError,

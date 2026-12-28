@@ -62,6 +62,8 @@ test('uses safe defaults when the state file is malformed', () => {
   assert.deepEqual(store.state.courses, []);
   assert.equal(store.state.settings.watchMinSeconds, 20);
   assert.equal(store.state.settings.portal, 'standard');
+  assert.equal(store.state.settings.round, 'major');
+  assert.equal(store.state.settings.rushActionGapMs, 500);
   store.save();
   assert.deepEqual(JSON.parse(fs.readFileSync(filePath, 'utf8')).courses, []);
   fs.rmSync(directory, { recursive: true, force: true });

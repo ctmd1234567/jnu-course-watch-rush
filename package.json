@@ -14,9 +14,9 @@
   "bugs": "https://github.com/ctmd1234567/jnu-course-watch-rush/issues",
   "main": "electron-main.js",
   "scripts": {
-    "start": "electron .",
+    "start": "set ELECTRON_RUN_AS_NODE= && electron .",
     "start:web": "node src/server.js",
-    "desktop": "electron .",
+    "desktop": "set ELECTRON_RUN_AS_NODE= && electron .",
     "build:win": "electron-builder --win nsis portable",
     "check": "node --check electron-main.js && node --check src/server.js && node --check src/course-agent.js && node --check src/store.js && node --check public/app.js",
     "capture-ui": "node scripts/capture-ui.js",

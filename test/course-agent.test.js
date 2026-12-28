@@ -18,6 +18,7 @@ const {
   isChromiumExecutable,
   safeUrl,
   sanitizeGraduatePageDiagnostic,
+  ROUND_NAME_PATTERNS,
 } = require('../src/course-agent');
 
 test('parses available selected/capacity text', () => {
@@ -207,11 +208,20 @@ test('matches only the official JNU course search POST response', () => {
     request: () => ({ method: () => method, resourceType: () => type }),
   });
   assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/queryCourse.do')), true);
+  assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/publicCourse.do')), true);
+  assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/programCourse.do')), true);
   assert.equal(isCourseSearchResponse(response('https://yjsxk.jnu.edu.cn/yjsxkapp/sys/xsxkapp/elective/queryCourse.do'), 'yjsxk.jnu.edu.cn'), true);
   assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/queryCourse.do'), 'yjsxk.jnu.edu.cn'), false);
   assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/addVolunteer.do')), false);
   assert.equal(isCourseSearchResponse(response('https://example.com/sys/xsxkapp/elective/queryCourse.do')), false);
   assert.equal(isCourseSearchResponse(response('https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/queryCourse.do', 'GET')), false);
+});
+
+test('matches the two JNU theory-course round names', () => {
+  assert.equal(ROUND_NAME_PATTERNS.major.test('石牌、深圳、珠海校区第一阶段（专业课选课轮次）'), true);
+  assert.equal(ROUND_NAME_PATTERNS.general.test('石牌、深圳、珠海校区第一阶段（通选课预选课轮次）'), true);
+  assert.equal(ROUND_NAME_PATTERNS.general.test('石牌、深圳、珠海校区第一阶段（专业课选课轮次）'), false);
+  assert.equal(ROUND_NAME_PATTERNS.major.test('石牌、深圳、珠海校区第一阶段（通选课预选课轮次）'), false);
 });
 
 test('uses separate entry URLs and browser profiles for the two systems', () => {

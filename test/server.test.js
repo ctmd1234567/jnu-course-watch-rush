@@ -50,7 +50,7 @@ test('allows duplicate course tasks and returns both to the frontend', async () 
     assert.equal(state.courses.length, 2);
     assert.notEqual(state.courses[0].id, state.courses[1].id);
     assert.equal(Object.hasOwn(state.settings, 'rushRoundSeconds'), false);
-    assert.equal(state.settings.rushActionGapMs, 0);
+    assert.equal(state.settings.rushActionGapMs, 500);
 
     const invalidSettings = await fetch(`http://127.0.0.1:${service.port}/api/settings`, {
       method: 'PATCH',
