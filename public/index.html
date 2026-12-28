@@ -127,6 +127,17 @@
           <p>两个入口分别保存登录状态。研究生系统暂按原系统的页面和接口方式尽力兼容，尚无研究生账号实测，页面或接口不同时会失败并生成脱敏诊断。</p>
         </div>
         <div class="setting-block">
+          <div class="setting-title"><span class="dot teal"></span><strong>选课轮次</strong><small>切换前请先停止任务</small></div>
+          <label class="portal-select">
+            <select name="round">
+              <option value="major">第一阶段（专业课选课轮次）</option>
+              <option value="general">第一阶段（通选课预选课轮次）</option>
+              <option value="manual">手动选择（程序不自动点轮次）</option>
+            </select>
+          </label>
+          <p>程序进入校内选课页后会自动选择该轮次；选择“手动选择”时程序会停在轮次弹窗，不自动点选、不自动开始选课，由你在浏览器里手动选轮次和开始。</p>
+        </div>
+        <div class="setting-block">
           <div class="setting-title"><span class="dot teal"></span><strong>蹲课随机间隔</strong><small>建议 20–30 秒</small></div>
           <div class="range-pair">
             <label><span>最短</span><div><input type="number" name="watchMinSeconds" min="15" max="180"><b>秒</b></div></label>
@@ -136,9 +147,9 @@
           <p>允许范围 15–180 秒。每次加入随机抖动，避免严格固定频率。</p>
         </div>
         <div class="setting-block">
-          <div class="setting-title"><span class="dot amber"></span><strong>抢课额外动作间隔</strong><small>默认 0ms</small></div>
+          <div class="setting-title"><span class="dot amber"></span><strong>抢课额外动作间隔</strong><small>默认 500ms</small></div>
           <label class="single-number"><input type="number" name="rushActionGapMs" step="1"><b>ms</b></label>
-          <p>不设上下限。追求最快可填 0；网络或学校页面不稳定时建议 100–500ms。</p>
+          <p>默认 500ms。追求最快可填 0，但连续请求更容易触发学校限流；建议保持 500–1000ms，若出现“操作频繁/稍后再试”程序会自动等待后重试。</p>
         </div>
         <label class="switch-row">
           <span><strong>自动点击确认</strong><small>关闭后停在确认弹窗</small></span>

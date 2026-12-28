@@ -114,7 +114,7 @@ function renderDiagnostic(runtime, courses) {
 
   setHealthStep('#healthBrowser', runtime.browser === 'open' ? 'ok' : runtime.running ? 'warn' : '', runtime.browser === 'open' ? `${runtime.browserName || '浏览器'} · ${runtime.browserTabs ?? 1} 个页面` : runtime.running ? '正在打开' : '尚未启动');
   setHealthStep('#healthLogin', runtime.login === 'ok' ? 'ok' : runtime.login === 'denied' ? 'error' : ['manual', 'recovering'].includes(runtime.login) ? 'warn' : '', ({ ok: '登录有效', manual: '等待人工认证', recovering: '自动恢复中', denied: '学校未授权' })[runtime.login] || '等待浏览器');
-  setHealthStep('#healthPage', ['all-courses', 'selection'].includes(runtime.page) ? 'ok' : runtime.login === 'ok' ? 'warn' : '', ({ 'all-courses': '全校课程已就绪', selection: '选课系统已进入' })[runtime.page] || '尚未进入');
+  setHealthStep('#healthPage', ['all-courses', 'public', 'selection'].includes(runtime.page) ? 'ok' : runtime.login === 'ok' ? 'warn' : '', ({ 'all-courses': '全校课程已就绪', public: '通识选修课已就绪', selection: '选课系统已进入' })[runtime.page] || '尚未进入');
   const courseDiagnostic = courses.find(course => course.lastResult?.diagnostic)?.lastResult?.diagnostic;
   setHealthStep('#healthCourse', courseDiagnostic?.level || (runtime.lastCheckAt ? 'ok' : ''), runtime.lastCheckAt ? (courseDiagnostic?.title || '已收到课程数据') : '尚未检测');
 }
@@ -133,6 +133,7 @@ function renderState(next, { forceSettings = false } = {}) {
   const form = $('#settingsForm');
   if (forceSettings || document.activeElement?.form !== form) {
     form.elements.portal.value = settings.portal || 'standard';
+    form.elements.round.value = settings.round || 'major';
     form.watchMinSeconds.value = settings.watchMinSeconds;
     form.watchMaxSeconds.value = settings.watchMaxSeconds;
     form.rushActionGapMs.value = settings.rushActionGapMs ?? 0;
@@ -140,6 +141,7 @@ function renderState(next, { forceSettings = false } = {}) {
     form.autoPickExperiment.checked = settings.autoPickExperiment;
   }
   form.elements.portal.disabled = runtime.running;
+  form.elements.round.disabled = runtime.running;
 
   const tbody = $('#courseRows');
   tbody.replaceChildren(...state.courses.map(course => {
@@ -215,6 +217,7 @@ $('#settingsForm').addEventListener('submit', async event => {
       method: 'PATCH',
       body: JSON.stringify({
         portal: form.elements.portal.value,
+        round: form.elements.round.value,
         watchMinSeconds: Number(form.watchMinSeconds.value),
         watchMaxSeconds: Number(form.watchMaxSeconds.value),
         rushActionGapMs: Number(form.rushActionGapMs.value),

@@ -121,14 +121,21 @@ app.delete('/api/courses/:id', (request, response) => {
 app.patch('/api/settings', (request, response) => {
   const requestedPortal = String(request.body.portal || 'standard');
   const portal = requestedPortal === 'freshman' ? 'graduate' : requestedPortal;
+  const round = String(request.body.round || store.state.settings.round || 'major');
   const watchMinSeconds = Number(request.body.watchMinSeconds);
   const watchMaxSeconds = Number(request.body.watchMaxSeconds);
   const rushActionGapMs = Math.max(0, Number(request.body.rushActionGapMs) || 0);
   if (!['standard', 'graduate'].includes(portal)) {
     return response.status(400).json({ error: '请选择有效的选课系统入口' });
   }
+  if (!['major', 'general', 'manual'].includes(round)) {
+    return response.status(400).json({ error: '请选择有效的选课轮次' });
+  }
   if (agent.runtime.running && portal !== store.state.settings.portal) {
     return response.status(409).json({ error: '请先停止任务，再切换选课系统入口' });
+  }
+  if (agent.runtime.running && round !== store.state.settings.round) {
+    return response.status(409).json({ error: '请先停止任务，再切换选课轮次' });
   }
   if (!Number.isFinite(watchMinSeconds) || watchMinSeconds < 15 || watchMinSeconds > 180) {
     return response.status(400).json({ error: '蹲课最短间隔必须为 15–180 秒' });
@@ -139,6 +146,7 @@ app.patch('/api/settings', (request, response) => {
   const previousSettings = store.state.settings;
   store.state.settings = {
     portal,
+    round,
     watchMinSeconds,
     watchMaxSeconds,
     rushActionGapMs,

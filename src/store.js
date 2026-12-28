@@ -4,9 +4,10 @@ const path = require('node:path');
 const DEFAULT_STATE = {
   settings: {
     portal: 'standard',
+    round: 'major',
     watchMinSeconds: 20,
     watchMaxSeconds: 30,
-    rushActionGapMs: 0,
+    rushActionGapMs: 500,
     autoConfirm: true,
     autoPickExperiment: false,
   },
@@ -38,6 +39,9 @@ class Store {
           portal: ['standard', 'graduate'].includes(normalizePortalId(savedSettings.portal))
             ? normalizePortalId(savedSettings.portal)
             : DEFAULT_STATE.settings.portal,
+          round: ['major', 'general', 'manual'].includes(savedSettings.round)
+            ? savedSettings.round
+            : DEFAULT_STATE.settings.round,
           watchMinSeconds: savedSettings.watchMinSeconds ?? DEFAULT_STATE.settings.watchMinSeconds,
           watchMaxSeconds: savedSettings.watchMaxSeconds ?? DEFAULT_STATE.settings.watchMaxSeconds,
           rushActionGapMs: Math.max(0, Number(savedSettings.rushActionGapMs) || 0),
